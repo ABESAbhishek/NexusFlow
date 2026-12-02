@@ -1,8 +1,16 @@
 import { EventEmitter } from "node:events";
+import { MockSmsAlertProvider, globalSmsAlertProvider } from "../alerts/smsProvider.js";
 import type { TelemetryInput } from "../telemetry/schema.js";
-import { executeTelemetryStreamPipeline, type StreamPipelineOptions, type ThresholdAlertEvent } from "./operators.js";
-import { globalTelemetryBroadcaster } from "./broadcaster.js";
-import { globalWebhookDispatcher } from "./webhook.js";
+import {
+  MovingAverageProcessor,
+  applyMathOperation,
+  evaluateThresholdRule,
+  type EnrichedTelemetryReading,
+  type StreamPipelineOptions,
+  type ThresholdAlertEvent
+} from "./operators.js";
+import { TelemetryBroadcaster, globalTelemetryBroadcaster } from "./broadcaster.js";
+import { WebhookDispatcher, globalWebhookDispatcher } from "./webhook.js";
 
 export type PipelineState = "idle" | "running" | "paused" | "error";
 
@@ -26,23 +34,38 @@ export interface LiveStreamPipelineConfig {
   autoDispatchAlerts?: boolean;
 }
 
+export interface PipelineCoordinatorDependencies {
+  broadcaster?: TelemetryBroadcaster;
+  webhookDispatcher?: WebhookDispatcher;
+  smsProvider?: MockSmsAlertProvider;
+}
+
 /**
  * Continuous Live Stream Pipeline Coordinator (Member 3 - Week 3 & 4 Target Milestone).
  * Bridges incoming sensor data ingestion directly with active compiled visual rule pipelines.
  * Features:
  * - Subscribes to live incoming telemetry readings from the broadcaster
- * - Evaluates mathematical transforms and sliding-window moving averages continuously
- * - Automatically routes triggered threshold alerts to webhooks and connected UI dashboards
+ * - Evaluates mathematical transforms and persistent sliding-window moving averages continuously
+ * - Automatically routes triggered threshold alerts to broadcaster, webhooks, and SMS channels
  * - Collects real-time latency and throughput execution profiling metrics
  */
 export class LiveStreamPipelineCoordinator extends EventEmitter {
   private readonly pipelines = new Map<string, LiveStreamPipelineConfig>();
   private readonly metrics = new Map<string, PipelineExecutionMetrics>();
+  private readonly processors = new Map<string, MovingAverageProcessor>();
+  private readonly broadcaster: TelemetryBroadcaster;
+  private readonly webhookDispatcher: WebhookDispatcher;
+  private readonly smsProvider: MockSmsAlertProvider;
   private isListening = false;
-  private readonly telemetryHandler = this.processIncomingReading.bind(this);
+  private readonly broadcastListener = ({ packet }: { packet: { payload: TelemetryInput } }) => {
+    this.processIncomingReading(packet.payload);
+  };
 
-  constructor() {
+  constructor(deps: PipelineCoordinatorDependencies = {}) {
     super();
+    this.broadcaster = deps.broadcaster ?? globalTelemetryBroadcaster;
+    this.webhookDispatcher = deps.webhookDispatcher ?? globalWebhookDispatcher;
+    this.smsProvider = deps.smsProvider ?? globalSmsAlertProvider;
   }
 
   /**
@@ -53,6 +76,13 @@ export class LiveStreamPipelineCoordinator extends EventEmitter {
       ...config,
       autoDispatchAlerts: config.autoDispatchAlerts ?? true
     });
+
+    const windowSize = config.options.movingAverageWindow;
+    if (windowSize && windowSize > 1) {
+      this.processors.set(config.pipelineId, new MovingAverageProcessor({ windowSize }));
+    } else {
+      this.processors.delete(config.pipelineId);
+    }
 
     const initialMetrics: PipelineExecutionMetrics = {
       pipelineId: config.pipelineId,
@@ -75,6 +105,7 @@ export class LiveStreamPipelineCoordinator extends EventEmitter {
   public unregisterPipeline(pipelineId: string): boolean {
     const existed = this.pipelines.delete(pipelineId);
     this.metrics.delete(pipelineId);
+    this.processors.delete(pipelineId);
     if (this.pipelines.size === 0) {
       this.teardownBroadcasterHook();
     }
@@ -88,6 +119,9 @@ export class LiveStreamPipelineCoordinator extends EventEmitter {
 
     metric.state = state;
     config.enabled = state === "running";
+    if (state === "running" && !metric.startedAt) {
+      metric.startedAt = new Date();
+    }
     this.emit("state_changed", { pipelineId, state });
     return true;
   }
@@ -96,31 +130,69 @@ export class LiveStreamPipelineCoordinator extends EventEmitter {
    * Continuous stream processor triggered whenever new sensor telemetry is ingested.
    */
   public processIncomingReading(reading: TelemetryInput): void {
-    const startNs = process.hrtime.bigint();
-
     for (const config of this.pipelines.values()) {
       if (!config.enabled) continue;
 
       const metric = this.metrics.get(config.pipelineId);
       if (!metric || metric.state !== "running") continue;
 
+      const startNs = process.hrtime.bigint();
       metric.totalIngested++;
 
-      // Execute stream processing logic (Math -> Windowed Moving Avg -> Threshold Alert Rules)
-      const result = executeTelemetryStreamPipeline([reading], config.options);
-
-      if (result.readings.length > 0) {
-        metric.totalProcessed += result.readings.length;
+      if (config.options.deviceIdFilter && reading.deviceId !== config.options.deviceIdFilter) {
+        continue;
+      }
+      if (
+        config.options.metricFilter &&
+        reading.metric.toLowerCase() !== config.options.metricFilter.toLowerCase()
+      ) {
+        continue;
       }
 
-      if (result.alerts.length > 0) {
-        metric.totalAlertsTriggered += result.alerts.length;
+      let transformedValue = reading.value;
+      let updatedUnit = reading.unit;
+
+      for (const transform of config.options.mathTransforms ?? []) {
+        transformedValue = applyMathOperation(transformedValue, transform);
+        if (transform.operation === "celsius_to_fahrenheit") updatedUnit = "fahrenheit";
+        if (transform.operation === "fahrenheit_to_celsius") updatedUnit = "celsius";
+        if (transform.operation === "bar_to_psi") updatedUnit = "psi";
+        if (transform.operation === "psi_to_bar") updatedUnit = "bar";
+      }
+
+      const afterMath: TelemetryInput = {
+        ...reading,
+        value: Number(transformedValue.toFixed(4)),
+        ...(updatedUnit ? { unit: updatedUnit } : {})
+      };
+
+      const processor = this.processors.get(config.pipelineId);
+      const enriched: EnrichedTelemetryReading = processor
+        ? processor.next(afterMath)
+        : {
+            ...afterMath,
+            rawValue: reading.value
+          };
+
+      metric.totalProcessed++;
+
+      const alerts: ThresholdAlertEvent[] = [];
+      for (const rule of config.options.thresholdRules ?? []) {
+        const alert = evaluateThresholdRule(enriched, rule);
+        if (alert) {
+          alerts.push(alert);
+        }
+      }
+
+      if (alerts.length > 0) {
+        metric.totalAlertsTriggered += alerts.length;
 
         if (config.autoDispatchAlerts) {
-          for (const alert of result.alerts) {
+          for (const alert of alerts) {
             this.emit("alert_triggered", { pipelineId: config.pipelineId, alert });
-            globalTelemetryBroadcaster.broadcastAlert(alert);
-            void globalWebhookDispatcher.dispatchAlert(alert);
+            this.broadcaster.broadcastAlert(alert);
+            void this.webhookDispatcher.dispatchAlert(alert);
+            void this.smsProvider.sendAlert(alert);
           }
         }
       }
@@ -149,16 +221,14 @@ export class LiveStreamPipelineCoordinator extends EventEmitter {
 
   private ensureBroadcasterHook(): void {
     if (!this.isListening) {
-      globalTelemetryBroadcaster.on("broadcast:telemetry", ({ packet }: { packet: { payload: TelemetryInput } }) => {
-        this.processIncomingReading(packet.payload);
-      });
+      this.broadcaster.on("broadcast:telemetry", this.broadcastListener);
       this.isListening = true;
     }
   }
 
   private teardownBroadcasterHook(): void {
     if (this.isListening) {
-      globalTelemetryBroadcaster.off("broadcast:telemetry", this.telemetryHandler);
+      this.broadcaster.off("broadcast:telemetry", this.broadcastListener);
       this.isListening = false;
     }
   }
