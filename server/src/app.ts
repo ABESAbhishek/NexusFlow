@@ -3,6 +3,9 @@ import cors from "cors";
 import helmet from "helmet";
 import { env } from "./config/env.js";
 import { databaseIsReady } from "./db/mongo.js";
+import { alertsRouter } from "./routes/alerts.routes.js";
+import { pipelinesRouter } from "./routes/pipelines.routes.js";
+import { streamsRouter } from "./routes/streams.routes.js";
 import { telemetryRouter } from "./routes/telemetry.routes.js";
 
 export const app = express();
@@ -22,6 +25,9 @@ app.get("/api/health", async (_req, res) => {
 });
 
 app.use("/api/telemetry", telemetryRouter);
+app.use("/api/alerts", alertsRouter);
+app.use("/api/pipelines", pipelinesRouter);
+app.use("/api/streams", streamsRouter);
 
 app.use((_req, res) => res.status(404).json({ error: "Route not found" }));
 
