@@ -225,8 +225,9 @@ export function compileVisualPipelineGraph(input: unknown): CompiledVisualPipeli
         parseWindowFromSubtitle(node.data.subtitle);
       const isMovingAverage =
         node.data.kind === "moving_average" ||
-        windowFromNode !== undefined ||
-        (node.data.title ?? "").toLowerCase().includes("moving average");
+        (node.data.kind !== "math" &&
+          (windowFromNode !== undefined ||
+            (node.data.title ?? "").toLowerCase().includes("moving average")));
 
       if (isMovingAverage) {
         movingAverageWindow = windowFromNode ?? 5;

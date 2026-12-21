@@ -4,7 +4,14 @@ import { closeDatabase, connectDatabase } from "./db/mongo.js";
 import { globalWebSocketServer } from "./streams/wsServer.js";
 
 async function start() {
-  await connectDatabase();
+  try {
+    await connectDatabase();
+  } catch (error) {
+    console.warn(
+      "MongoDB is unavailable; starting NexusFlow in ephemeral stream-only mode.",
+      error instanceof Error ? error.message : error
+    );
+  }
   const server = app.listen(env.PORT, () => {
     console.info(`NexusFlow API listening on http://localhost:${env.PORT}`);
     console.info(`NexusFlow WebSocket stream listening on ws://localhost:${env.PORT}/ws/telemetry`);
