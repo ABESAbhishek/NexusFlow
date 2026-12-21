@@ -1,15 +1,20 @@
 import { app } from "./app.js";
 import { env } from "./config/env.js";
 import { closeDatabase, connectDatabase } from "./db/mongo.js";
+import { globalWebSocketServer } from "./streams/wsServer.js";
 
 async function start() {
   await connectDatabase();
   const server = app.listen(env.PORT, () => {
     console.info(`NexusFlow API listening on http://localhost:${env.PORT}`);
+    console.info(`NexusFlow WebSocket stream listening on ws://localhost:${env.PORT}/ws/telemetry`);
   });
+
+  globalWebSocketServer.attach(server, "/ws/telemetry");
 
   const shutdown = (signal: string) => {
     console.info(`${signal} received; shutting down gracefully`);
+    globalWebSocketServer.close();
     server.close(() => {
       void closeDatabase().finally(() => process.exit(0));
     });
