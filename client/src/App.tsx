@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background, Controls, MiniMap, ReactFlow, ReactFlowProvider, useReactFlow,
   addEdge, useEdgesState, useNodesState, type Connection, type Node,
@@ -26,6 +26,12 @@ type PipelineNodeData = {
   alertType?: string;
   threshold?: number;
   message?: string;
+  deviceId?: string;
+  factor?: number;
+  offset?: number;
+  min?: number;
+  max?: number;
+  decimals?: number;
 };
 
 function SensorNode({ data }: { data: PipelineNodeData }) {
@@ -55,44 +61,20 @@ function AlertNode({ data }: { data: PipelineNodeData }) {
 }
 
 const nodeTypes: NodeTypes = { sensor: SensorNode, filter: FilterNode, alert: AlertNode };
-const telemetryData = [
-  { time: "10:00", temperature: 28 },
-  { time: "10:05", temperature: 32 },
-  { time: "10:10", temperature: 30 },
-  { time: "10:15", temperature: 36 },
-  { time: "10:20", temperature: 34 },
-  { time: "10:25", temperature: 42 },
-  { time: "10:30", temperature: 39 },
-  { time: "10:35", temperature: 45 }
-];
+type TelemetryPoint = { time: string; temperature: number };
+
+const API_BASE = (
+  import.meta as ImportMeta & { env: { VITE_API_URL?: string } }
+).env.VITE_API_URL ?? "http://localhost:3001";
 
 function calculateMathResult(
-  operation: string | undefined,
+  readings: TelemetryPoint[],
   windowSize: number | undefined
 ): number {
-  const size = Math.min(
-    Math.max(Math.floor(windowSize ?? 5), 1),
-    telemetryData.length
-  );
-
-  const readings = telemetryData
-    .slice(-size)
-    .map((item) => item.temperature);
-
-  switch (operation) {
-    case "Sum":
-      return readings.reduce((total, value) => total + value, 0);
-
-    case "Minimum":
-      return Math.min(...readings);
-
-    case "Maximum":
-      return Math.max(...readings);
-
-    case "Moving Average":
-    default:
-      return readings.reduce((total, value) => total + value, 0) / readings.length;
-  }
+  if (readings.length === 0) return 0;
+  const size = Math.min(Math.max(Math.floor(windowSize ?? 5), 1), readings.length);
+  const values = readings.slice(-size).map((item) => item.temperature);
+  return values.reduce((total, value) => total + value, 0) / values.length;
 }
 
 type ConnectedWorkflow = {
@@ -192,13 +174,19 @@ function findConnectedWorkflow(
 
 
 function TelemetryChart({
+  readings,
   operation,
   windowSize
 }: {
+  readings: TelemetryPoint[];
   operation?: string;
   windowSize?: number;
 }) {
-  const mathResult = calculateMathResult(operation, windowSize);
+  const mathResult = calculateMathResult(readings, windowSize);
+  const values = readings.map((item) => item.temperature);
+  const current = values.length ? values[values.length - 1] : null;
+  const maximum = values.length ? Math.max(...values) : null;
+  const minimum = values.length ? Math.min(...values) : null;
 
   return (
     <div className="telemetry-panel">
@@ -207,34 +195,34 @@ function TelemetryChart({
           <span className="eyebrow">SENSOR ANALYTICS</span>
           <h2>Temperature telemetry</h2>
         </div>
-        <span className="telemetry-unit">°C · SIMULATED DATA</span>
+        <span className="telemetry-unit">°C · LIVE API STREAM</span>
       </div>
 
       <div className="telemetry-stats">
         <div className="telemetry-stat">
           <span>Current</span>
-          <strong>{telemetryData[telemetryData.length - 1].temperature}°C</strong>
+          <strong>{current === null ? "—" : `${current}°C`}</strong>
         </div>
 
         <div className="telemetry-stat">
           <span>{operation ?? "Moving Average"}</span>
-          <strong>{mathResult.toFixed(2)}°C</strong>
+          <strong>{readings.length ? `${mathResult.toFixed(2)}°C` : "—"}</strong>
         </div>
 
         <div className="telemetry-stat">
           <span>Maximum</span>
-          <strong>{Math.max(...telemetryData.map((item) => item.temperature))}°C</strong>
+          <strong>{maximum === null ? "—" : `${maximum}°C`}</strong>
         </div>
 
         <div className="telemetry-stat">
           <span>Minimum</span>
-          <strong>{Math.min(...telemetryData.map((item) => item.temperature))}°C</strong>
+          <strong>{minimum === null ? "—" : `${minimum}°C`}</strong>
         </div>
       </div>
 
       <div className="telemetry-chart">
         <ResponsiveContainer width="100%" height="100%">
-          <LineChart data={telemetryData}>
+          <LineChart data={readings}>
             <CartesianGrid stroke="#253244" strokeDasharray="3 3" />
             <XAxis dataKey="time" stroke="#8293a7" />
             <YAxis stroke="#8293a7" />
@@ -393,9 +381,96 @@ function Studio() {
     actionType: string;
   } | null>(null);
   const [workflowMessage, setWorkflowMessage] = useState(
-    "Waiting for workflow validation."
+    "Connect the starter graph, then deploy it to the live pipeline engine."
   );
+  const [telemetryData, setTelemetryData] = useState<TelemetryPoint[]>([]);
+  const [apiStatus, setApiStatus] = useState<"checking" | "online" | "degraded" | "offline">("checking");
+  const [apiMessage, setApiMessage] = useState("Checking API connection…");
+  const [pipelineId, setPipelineId] = useState<string | null>(null);
+  const [deploying, setDeploying] = useState(false);
+  const [lastEvent, setLastEvent] = useState("Waiting for live telemetry");
+  const deployedPipelineRef = useRef<string | null>(null);
   const { screenToFlowPosition } = useReactFlow();
+
+  useEffect(() => {
+    let active = true;
+    const loadInitialData = async () => {
+      try {
+        const healthResponse = await fetch(`${API_BASE}/api/health`);
+        const health = await healthResponse.json() as { status?: string; database?: string };
+        if (!active) return;
+        setApiStatus(healthResponse.ok ? "online" : "degraded");
+        setApiMessage(health.database === "connected"
+          ? "API and MongoDB connected"
+          : "API reachable · running in stream-only mode");
+
+        const recentResponse = await fetch(`${API_BASE}/api/telemetry/recent?deviceId=turbine-01&metric=temperature&limit=60`);
+        if (recentResponse.ok) {
+          const body = await recentResponse.json() as { readings?: Array<Record<string, unknown>> };
+          const rows = (body.readings ?? []).map((row) => {
+            const timestamp = new Date(String(row.timestamp ?? Date.now()));
+            return {
+              time: timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+              temperature: Number(row.value)
+            };
+          }).filter((row) => Number.isFinite(row.temperature));
+          if (active && rows.length) setTelemetryData(rows.reverse());
+        }
+      } catch {
+        if (active) {
+          setApiStatus("offline");
+          setApiMessage("API unavailable · start the backend on port 3001");
+        }
+      }
+    };
+
+    void loadInitialData();
+    const stream = new EventSource(`${API_BASE}/api/telemetry/stream`);
+    stream.onopen = () => {
+      if (active) setLastEvent("Live stream connected");
+    };
+    stream.onmessage = (event) => {
+      try {
+        const packet = JSON.parse(event.data) as {
+          type?: string;
+          payload?: Record<string, unknown>;
+        };
+        const payload = packet.payload;
+        if (!payload) return;
+        if (packet.type === "telemetry") {
+          const metric = String(payload.metric ?? (payload.metadata as Record<string, unknown> | undefined)?.metric ?? "");
+          const value = Number(payload.value);
+          if (metric.toLowerCase() === "temperature" && Number.isFinite(value)) {
+            const timestamp = new Date(String(payload.timestamp ?? Date.now()));
+            setTelemetryData((current) => [...current.slice(-59), {
+              time: timestamp.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+              temperature: value
+            }]);
+            setLastEvent("Telemetry received from backend");
+          }
+        } else if (packet.type === "alert") {
+          const value = Number(payload.value);
+          setActionResult({
+            status: "triggered",
+            message: `Backend alert: ${String(payload.deviceId ?? "sensor")} ${String(payload.metric ?? "metric")} crossed its configured threshold.`,
+            value: Number.isFinite(value) ? value : 0,
+            actionType: String(payload.severity ?? "warning").toUpperCase()
+          });
+          setLastEvent("Threshold alert received");
+        }
+      } catch {
+        setLastEvent("Received an unreadable stream event");
+      }
+    };
+    stream.onerror = () => {
+      if (active) setLastEvent("Reconnecting to live stream…");
+    };
+
+    return () => {
+      active = false;
+      stream.close();
+    };
+  }, []);
 
   const onDragStart = (
     event: React.DragEvent<HTMLButtonElement>,
@@ -485,35 +560,16 @@ function Studio() {
 
   useEffect(() => {
     const validation = findConnectedWorkflow(nodes, edges);
-
     setWorkflowMessage(validation.message);
-
-    const workflow = validation.workflow;
-
-    if (!workflow) {
-      setActionResult(null);
-      return;
+    const previousPipelineId = deployedPipelineRef.current;
+    if (previousPipelineId) {
+      deployedPipelineRef.current = null;
+      void fetch(`${API_BASE}/api/pipelines/${encodeURIComponent(previousPipelineId)}`, {
+        method: "DELETE"
+      }).catch(() => undefined);
+      setPipelineId(null);
     }
-
-    const operation = String(
-      workflow.mathNode.data.operation ?? "Moving Average"
-    );
-
-    const windowSize = Number(
-      workflow.mathNode.data.windowSize ?? 5
-    );
-
-    const value = calculateMathResult(operation, windowSize);
-    const threshold = Number(workflow.alertNode.data.threshold ?? 80);
-
-    setActionResult({
-      status: value >= threshold ? "triggered" : "waiting",
-      message: String(
-        workflow.alertNode.data.message ?? "Temperature threshold exceeded!"
-      ),
-      value,
-      actionType: String(workflow.alertNode.data.alertType ?? "SMS"),
-    });
+    if (!validation.workflow) setActionResult(null);
   }, [nodes, edges]);
 
   const updateSelectedNode = (
@@ -588,6 +644,126 @@ function Studio() {
   };
 
 
+  const deployWorkflow = async () => {
+    const validation = findConnectedWorkflow(nodes, edges);
+    if (!validation.workflow) {
+      setWorkflowMessage(validation.message);
+      return;
+    }
+
+    setDeploying(true);
+    try {
+      const compiledNodes = nodes.map((node) => {
+        const data = node.data as PipelineNodeData;
+        if (node.type === "sensor") {
+          const metric = String(data.sensorType ?? "Temperature").toLowerCase().replace(/\s+/g, "_");
+          return {
+            id: node.id,
+            type: node.type,
+            data: { ...data, deviceId: String(data.deviceId ?? "turbine-01"), metric }
+          };
+        }
+        if (node.type === "filter") {
+          const operation = String(data.operation ?? "Moving Average");
+          const mathOperations: Record<string, string> = {
+            Scale: "scale",
+            Offset: "offset",
+            Clamp: "clamp",
+            Round: "round",
+            "Absolute value": "abs",
+            "Celsius to Fahrenheit": "celsius_to_fahrenheit"
+          };
+          return {
+            id: node.id,
+            type: node.type,
+            data: operation === "Moving Average"
+              ? { ...data, operation: undefined, kind: "moving_average", movingAverageWindow: Number(data.windowSize ?? 5) }
+              : { ...data, windowSize: undefined, movingAverageWindow: undefined, kind: "math", operation: mathOperations[operation] ?? "scale", factor: Number(data.factor ?? 1.1), offset: Number(data.offset ?? 0), min: Number(data.min ?? 0), max: Number(data.max ?? 100), decimals: Number(data.decimals ?? 2) }
+          };
+        }
+        return {
+          id: node.id,
+          type: node.type,
+          data: { ...data, ruleId: `${node.id}-rule`, comparator: "gt", severity: "warning" }
+        };
+      });
+
+      const response = await fetch(`${API_BASE}/api/pipelines/compile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          nodes: compiledNodes,
+          edges: edges.map((edge) => ({ id: edge.id, source: edge.source, target: edge.target })),
+          deploy: true,
+          pipelineId: `nexusflow-${Date.now()}`,
+          name: "NexusFlow Visual Pipeline",
+          enabled: true,
+          autoDispatchAlerts: true
+        })
+      });
+      const body = await response.json() as {
+        error?: string;
+        pipeline?: { pipelineId?: string };
+        compiled?: { summary?: { executionOrder?: string[] } };
+      };
+      if (!response.ok) throw new Error(body.error ?? `Pipeline deployment failed (${response.status})`);
+      const deployedId = body.pipeline?.pipelineId;
+      if (!deployedId) throw new Error("Backend did not return a deployed pipeline ID.");
+      deployedPipelineRef.current = deployedId;
+      setPipelineId(deployedId);
+      setWorkflowMessage(`Deployed successfully · execution order: ${(body.compiled?.summary?.executionOrder ?? []).join(" → ")}`);
+      setActionResult({
+        status: "waiting",
+        message: "Pipeline is running on the backend. Send a test reading to exercise the alert rule.",
+        value: 0,
+        actionType: "Backend pipeline"
+      });
+      setLastEvent(`Pipeline ${deployedId} deployed`);
+    } catch (error) {
+      setWorkflowMessage(error instanceof Error ? error.message : "Unable to deploy workflow.");
+      setPipelineId(null);
+    } finally {
+      setDeploying(false);
+    }
+  };
+
+  const sendTestTelemetry = async () => {
+    const sensor = nodes.find((node) => node.type === "sensor");
+    const alert = nodes.find((node) => node.type === "alert");
+    if (!pipelineId || !sensor || !alert) {
+      setWorkflowMessage("Deploy a connected workflow before sending test telemetry.");
+      return;
+    }
+    const sensorData = sensor.data as PipelineNodeData;
+    const alertData = alert.data as PipelineNodeData;
+    const metric = String(sensorData.sensorType ?? "Temperature").toLowerCase().replace(/\s+/g, "_");
+    const threshold = Number(alertData.threshold ?? 80);
+    const sampleCount = Math.min(1000, Math.max(5, Math.floor(Number((nodes.find((node) => node.type === "filter")?.data as PipelineNodeData | undefined)?.windowSize ?? 5))));
+    const readings = Array.from({ length: sampleCount }, (_, index) => ({
+      deviceId: String(sensorData.deviceId ?? "turbine-01"),
+      metric,
+      value: threshold + 10 + index,
+      unit: String(sensorData.unit ?? "celsius"),
+      timestamp: new Date(Date.now() + index * 1000).toISOString(),
+      location: "factory-floor-a"
+    }));
+    try {
+      const response = await fetch(`${API_BASE}/api/telemetry/batch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ readings })
+      });
+      const body = await response.json() as { error?: string; accepted?: number; persisted?: boolean };
+      if (!response.ok) throw new Error(body.error ?? `Telemetry ingestion failed (${response.status})`);
+      setLastEvent(`Backend accepted ${body.accepted ?? readings.length} test readings`);
+      setWorkflowMessage(body.persisted
+        ? "Test telemetry persisted to MongoDB and sent through the live pipeline."
+        : "Test telemetry processed in live stream mode; MongoDB is currently disconnected.");
+    } catch (error) {
+      setWorkflowMessage(error instanceof Error ? error.message : "Unable to send test telemetry.");
+    }
+  };
+
   const saveGraph = () => {
     try {
       const graph = {
@@ -621,7 +797,7 @@ function Studio() {
     <header className="topbar">
       <a className="brand" href="#"><span className="brand-mark"><Workflow size={19} /></span><span>NEXUS<span className="brand-accent">FLOW</span><small>TELEMETRY STUDIO</small></span></a>
       <div className="topbar-center"><span className="live-indicator" /> WORKSPACE <b>/</b> UNTITLED PIPELINE</div>
-      <div className="topbar-actions"><span className="draft-label">WEEK 01 · FOUNDATION</span><button className="reset-button" onClick={resetGraph}>Reset starter</button><button className="save-button" onClick={saveGraph}><Save size={15} /> {saved ? "Saved locally" : "Save graph"}</button></div>
+      <div className="topbar-actions"><span className="draft-label">{pipelineId ? "PIPELINE DEPLOYED" : "WORKSPACE DRAFT"}</span><button className="reset-button" onClick={resetGraph}>Reset starter</button><button className="reset-button" onClick={() => void deployWorkflow()} disabled={deploying}>{deploying ? "Deploying…" : "Deploy workflow"}</button><button className="save-button" onClick={saveGraph}><Save size={15} /> {saved ? "Saved locally" : "Save graph"}</button></div>
     </header>
     <main className="workspace">
       <aside className="sidebar">
@@ -682,6 +858,13 @@ function Studio() {
 
             {selectedNode.type === "sensor" && (
               <>
+                <label className="config-label">Device ID</label>
+                <input
+                  className="config-input"
+                  type="text"
+                  value={String(selectedNode.data.deviceId ?? "turbine-01")}
+                  onChange={(event) => updateSelectedNode("deviceId", event.target.value)}
+                />
                 <label className="config-label">Sensor type</label>
                 <select
                   className="config-input"
@@ -718,21 +901,53 @@ function Studio() {
                   }
                 >
                   <option value="Moving Average">Moving Average</option>
-                  <option value="Sum">Sum</option>
-                  <option value="Minimum">Minimum</option>
-                  <option value="Maximum">Maximum</option>
+                  <option value="Scale">Scale</option>
+                  <option value="Offset">Offset</option>
+                  <option value="Clamp">Clamp</option>
+                  <option value="Round">Round</option>
+                  <option value="Absolute value">Absolute value</option>
+                  <option value="Celsius to Fahrenheit">Celsius to Fahrenheit</option>
                 </select>
 
-                <label className="config-label">Window size</label>
-                <input
-                  className="config-input"
-                  type="number"
-                  min="1"
-                  value={Number(selectedNode.data.windowSize ?? 5)}
-                  onChange={(event) =>
-                    updateSelectedNode("windowSize", Number(event.target.value))
-                  }
-                />
+                {String(selectedNode.data.operation ?? "Moving Average") === "Moving Average" ? (
+                  <>
+                    <label className="config-label">Window size</label>
+                    <input
+                      className="config-input"
+                      type="number"
+                      min="1"
+                      max="1000"
+                      value={Number(selectedNode.data.windowSize ?? 5)}
+                      onChange={(event) => updateSelectedNode("windowSize", Number(event.target.value))}
+                    />
+                  </>
+                ) : null}
+                {String(selectedNode.data.operation) === "Scale" ? (
+                  <>
+                    <label className="config-label">Scale factor</label>
+                    <input className="config-input" type="number" step="0.1" value={Number(selectedNode.data.factor ?? 1.1)} onChange={(event) => updateSelectedNode("factor", Number(event.target.value))} />
+                  </>
+                ) : null}
+                {String(selectedNode.data.operation) === "Offset" ? (
+                  <>
+                    <label className="config-label">Offset amount</label>
+                    <input className="config-input" type="number" step="0.1" value={Number(selectedNode.data.offset ?? 0)} onChange={(event) => updateSelectedNode("offset", Number(event.target.value))} />
+                  </>
+                ) : null}
+                {String(selectedNode.data.operation) === "Clamp" ? (
+                  <>
+                    <label className="config-label">Minimum</label>
+                    <input className="config-input" type="number" value={Number(selectedNode.data.min ?? 0)} onChange={(event) => updateSelectedNode("min", Number(event.target.value))} />
+                    <label className="config-label">Maximum</label>
+                    <input className="config-input" type="number" value={Number(selectedNode.data.max ?? 100)} onChange={(event) => updateSelectedNode("max", Number(event.target.value))} />
+                  </>
+                ) : null}
+                {String(selectedNode.data.operation) === "Round" ? (
+                  <>
+                    <label className="config-label">Decimal places</label>
+                    <input className="config-input" type="number" min="0" max="8" value={Number(selectedNode.data.decimals ?? 2)} onChange={(event) => updateSelectedNode("decimals", Number(event.target.value))} />
+                  </>
+                ) : null}
               </>
             )}
 
@@ -783,8 +998,8 @@ function Studio() {
         )}
         <div className="sidebar-divider" />
         <div className="sidebar-heading">WORKSPACE STATUS</div>
-        <div className="status-card"><div><span>Canvas nodes</span><b>{counts.nodes.toString().padStart(2, "0")}</b></div><div><span>Connections</span><b>{counts.connections.toString().padStart(2, "0")}</b></div><div><span>Database</span><b className="offline">Not connected</b></div></div>
-        <div className="sidebar-note"><Database size={15} /><span>Week 1 foundation<br /><b>MongoDB setup pending</b></span></div>
+        <div className="status-card"><div><span>Canvas nodes</span><b>{counts.nodes.toString().padStart(2, "0")}</b></div><div><span>Connections</span><b>{counts.connections.toString().padStart(2, "0")}</b></div><div><span>API status</span><b className={apiStatus === "online" ? "" : "offline"}>{apiStatus.toUpperCase()}</b></div></div>
+        <div className="sidebar-note"><Database size={15} /><span>BACKEND CONNECTION<br /><b>{apiMessage}</b></span></div>
       </aside>
       <section className="canvas-section">
         <div className="canvas-toolbar"><div><span className="eyebrow">VISUAL WORKFLOW</span><h1>Pipeline canvas</h1></div><div className="canvas-meta"><span><i className="legend-dot cyan-dot" /> SOURCE</span><span><i className="legend-dot violet-dot" /> PROCESS</span><span><i className="legend-dot orange-dot" /> ACTION</span></div></div>
@@ -805,6 +1020,7 @@ function Studio() {
         </div>
 
         <TelemetryChart
+          readings={telemetryData}
           operation={mathOperation}
           windowSize={mathWindowSize}
         />
@@ -851,11 +1067,16 @@ function Studio() {
             {actionResult?.status === "triggered"
               ? actionResult.message
               : actionResult
-                ? "Workflow is connected. Waiting for the calculated value to reach the configured threshold."
+                ? actionResult.message
                 : workflowMessage}
           </p>
+          <div className="topbar-actions">
+            <button className="reset-button" onClick={() => void sendTestTelemetry()} disabled={!pipelineId}>Send test telemetry</button>
+            <span className="draft-label">{pipelineId ? `ID: ${pipelineId}` : "Not deployed"}</span>
+          </div>
+          <p className="sidebar-copy">{lastEvent}</p>
         </div>
-        <footer className="canvas-footer"><span><Cpu size={14} /> NEXUSFLOW GRAPH EDITOR</span><span>{counts.nodes} NODES <b>·</b> {counts.connections} EDGES <b>·</b> LOCAL DRAFT</span></footer>
+        <footer className="canvas-footer"><span><Cpu size={14} /> NEXUSFLOW GRAPH EDITOR</span><span>{counts.nodes} NODES <b>·</b> {counts.connections} EDGES <b>·</b> {pipelineId ? "BACKEND DEPLOYED" : "LOCAL DRAFT"}</span></footer>
       </section>
     </main>
   </div >;
