@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background, Controls, MiniMap, ReactFlow, ReactFlowProvider, useReactFlow,
   addEdge, useEdgesState, useNodesState, type Connection, type Node,
@@ -389,6 +389,7 @@ function Studio() {
   const [pipelineId, setPipelineId] = useState<string | null>(null);
   const [deploying, setDeploying] = useState(false);
   const [lastEvent, setLastEvent] = useState("Waiting for live telemetry");
+  const deployedPipelineRef = useRef<string | null>(null);
   const { screenToFlowPosition } = useReactFlow();
 
   useEffect(() => {
@@ -560,10 +561,15 @@ function Studio() {
   useEffect(() => {
     const validation = findConnectedWorkflow(nodes, edges);
     setWorkflowMessage(validation.message);
-    if (!validation.workflow) {
-      setActionResult(null);
+    const previousPipelineId = deployedPipelineRef.current;
+    if (previousPipelineId) {
+      deployedPipelineRef.current = null;
+      void fetch(`${API_BASE}/api/pipelines/${encodeURIComponent(previousPipelineId)}`, {
+        method: "DELETE"
+      }).catch(() => undefined);
       setPipelineId(null);
     }
+    if (!validation.workflow) setActionResult(null);
   }, [nodes, edges]);
 
   const updateSelectedNode = (
@@ -703,6 +709,7 @@ function Studio() {
       if (!response.ok) throw new Error(body.error ?? `Pipeline deployment failed (${response.status})`);
       const deployedId = body.pipeline?.pipelineId;
       if (!deployedId) throw new Error("Backend did not return a deployed pipeline ID.");
+      deployedPipelineRef.current = deployedId;
       setPipelineId(deployedId);
       setWorkflowMessage(`Deployed successfully · execution order: ${(body.compiled?.summary?.executionOrder ?? []).join(" → ")}`);
       setActionResult({
